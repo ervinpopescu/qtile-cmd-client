@@ -1,5 +1,5 @@
 binary_name := "qticc"
-python_version := env("PYTHON_VERSION", "3.12")
+python_version := env("PYTHON_VERSION", "3.13")
 qtile_repo := env("QTILE_REPO", "https://github.com/qtile/qtile")
 qtile_branch := env("QTILE_BRANCH", "master")
 docker_image := "qticc-test-" + python_version
