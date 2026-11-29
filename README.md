@@ -49,7 +49,7 @@ make clippy     # Run linting
 You can run the full integration test suite (which requires a running Qtile instance) inside a clean Docker container based on Debian Sid.
 
 ```bash
-# Build and run X11 tests (defaults to Python 3.12)
+# Build and run X11 tests (defaults to Python 3.13)
 make docker-test-x11
 
 # Build and run Wayland tests for a specific Python version

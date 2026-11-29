@@ -23,7 +23,7 @@ cargo fmt -- --check
 just clippy
 
 # Integration tests (require a running Qtile instance)
-just docker-test-x11                              # X11 tests in Docker (Python 3.12 default)
+just docker-test-x11                              # X11 tests in Docker (Python 3.13 default)
 PYTHON_VERSION=3.13 just docker-test-wl           # Wayland tests
 just docker-shell                                 # drop into test container
 
@@ -60,7 +60,7 @@ Socket path: `$XDG_CACHE_HOME/qtile/qtilesocket.<display>` (defaults to `~/.cach
 
 ### CI
 
-Self-hosted GitHub Actions runner (`qtile`) on Fedora 44. Matrix: Python 3.12 / 3.13 / 3.14 × Rust stable / nightly. Python 3.14 and nightly are `continue-on-error`.
+Self-hosted GitHub Actions runner (`qtile`) on Fedora 44. Matrix: Python 3.13 / 3.14 / 3.15 × Rust stable / nightly.
 
 **Shared PVC** at `/opt/hostedtoolcache` caches `RUSTUP_HOME`, `CARGO_HOME`, and `UV_CACHE_DIR`. Wayland dependencies (wlroots, Xwayland, etc.) are baked into the runner image — no runtime installation needed.
 

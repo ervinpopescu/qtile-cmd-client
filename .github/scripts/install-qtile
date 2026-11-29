@@ -2,8 +2,8 @@
 
 set -e
 
-# Use the provided python version or default to 3.12
-PYTHON_VERSION="${1:-3.12}"
+# Use the provided python version or default to 3.13
+PYTHON_VERSION="${1:-3.13}"
 # Use provided qtile repo or default to upstream
 QTILE_REPO="${2:-https://github.com/qtile/qtile}"
 # Use provided qtile branch or default to master
