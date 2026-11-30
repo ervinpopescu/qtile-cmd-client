@@ -21,6 +21,34 @@ const READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// `qticc` indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(feature = "framing")]
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "framing")]
+pub(crate) fn wrap_command_envelope(data: &str) -> anyhow::Result<String> {
+    let value = serde_json::from_str::<Value>(data).unwrap_or_else(|_| Value::String(data.into()));
+
+    let payload = match value {
+        Value::Object(map) if map.contains_key("message_type") => Value::Object(map),
+        Value::Array(array) if array.len() == 5 && array[1].is_string() => json!({
+            "message_type": "command",
+            "content": {
+                "selectors": array[0],
+                "name": array[1],
+                "args": array[2],
+                "kwargs": array[3],
+                "lifted": array[4]
+            }
+        }),
+        value => json!({
+            "message_type": "command",
+            "content": value
+        }),
+    };
+
+    serde_json::to_string(&payload).context("Failed to serialize command envelope")
+}
+
 /// Discovers the Qtile socket file path by checking the following in order:
 /// 1.  An explicitly provided display name.
 /// 2.  `WAYLAND_DISPLAY` environment variable.
@@ -73,6 +101,11 @@ pub struct Client {
 }
 
 impl Client {
+    #[cfg(feature = "framing")]
+    pub fn new_from_stream(stream: UnixStream, _framed: bool) -> Self {
+        Self { stream }
+    }
+
     pub fn connect() -> anyhow::Result<Self> {
         Self::connect_with_path(None)
     }
@@ -93,8 +126,65 @@ impl Client {
     }
 
     /// Send a message and get a response using a one-off connection.
-    pub fn send_request(data: String) -> anyhow::Result<String> {
-        let mut client = Self::connect()?;
+    /// When `framed` is true, uses the JSON IPC length-prefixed framing protocol.
+    /// Falls back to legacy unframed mode otherwise, with auto-retry on empty response.
+    pub fn send_request(data: String, framed: bool) -> anyhow::Result<String> {
+        Self::send_request_with_path(data, framed, None)
+    }
+
+    pub(crate) fn send_request_with_path(
+        data: String,
+        framed: bool,
+        path: Option<PathBuf>,
+    ) -> anyhow::Result<String> {
+        let res = Self::try_send_request(data.clone(), framed, path.clone());
+        let is_io_error = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<io::Error>().is_some())
+        };
+
+        // If the server closes an unframed request without replying, retry with framing.
+        if !framed {
+            if matches!(&res, Ok(response) if response.is_empty())
+                || matches!(&res, Err(error) if is_io_error(error))
+            {
+                return Self::try_send_request(data, true, path);
+            }
+            return res;
+        }
+        // If framing failed at the transport level (I/O error), the server likely uses the
+        // legacy protocol (no framing support). Retry without framing.
+        if let Err(ref e) = res {
+            if is_io_error(e) {
+                return Self::try_send_request(data, false, path);
+            }
+        }
+        res
+    }
+
+    fn try_send_request(
+        data: String,
+        framed: bool,
+        path: Option<PathBuf>,
+    ) -> anyhow::Result<String> {
+        let mut client = Self::connect_with_path(path)?;
+        if framed {
+            #[cfg(feature = "framing")]
+            {
+                let framed_data = wrap_command_envelope(&data)?;
+                client.write_frame(framed_data.as_bytes())?;
+                // Shutdown write so legacy servers that read-until-EOF don't
+                // deadlock waiting for more data while we wait for a reply.
+                let _ = client.stream.shutdown(std::net::Shutdown::Write);
+                let bytes = client.read_frame()?;
+                return String::from_utf8(bytes).context("frame payload is not valid UTF-8");
+            }
+            #[cfg(not(feature = "framing"))]
+            {
+                let _ = framed; // suppress unused warning
+            }
+        }
         client.stream.write_all(data.as_bytes())?;
 
         // Issue 2: ENOTCONN / BrokenPipe from shutdown means the server already closed
@@ -142,14 +232,51 @@ impl Client {
         String::from_utf8(raw).context("ipc: response is not valid UTF-8")
     }
 
+    /// Write a length-prefixed frame (4-byte big-endian length + payload).
+    #[cfg(feature = "framing")]
+    pub fn write_frame(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        let len = data.len() as u32;
+        self.stream
+            .write_all(&len.to_be_bytes())
+            .context("Failed to write frame header")?;
+        self.stream
+            .write_all(data)
+            .context("Failed to write frame body")?;
+        Ok(())
+    }
+
+    /// Read a length-prefixed frame (4-byte big-endian length + payload).
+    #[cfg(feature = "framing")]
+    pub fn read_frame(&mut self) -> anyhow::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        self.stream
+            .read_exact(&mut len_buf)
+            .context("Failed to read frame header")?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_FRAME_SIZE {
+            return Err(anyhow::Error::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ipc: frame length {len} exceeds maximum {MAX_FRAME_SIZE}"),
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        self.stream
+            .read_exact(&mut buf)
+            .context("Failed to read frame body")?;
+        Ok(buf)
+    }
+
     /// Legacy wrapper for backward compatibility.
     #[allow(dead_code)]
     pub fn send(data: String) -> anyhow::Result<String> {
-        Self::send_request(data)
+        Self::send_request(data, false)
     }
 
     /// Validates and parses the Qtile IPC response.
-    pub fn match_response(response: anyhow::Result<String>) -> anyhow::Result<Value> {
+    pub fn match_response(
+        response: anyhow::Result<String>,
+        _framed: bool,
+    ) -> anyhow::Result<Value> {
         let response = response?;
         let mut s: Value = serde_json::from_str(&response).context("ipc.Client: invalid JSON")?;
 
@@ -320,7 +447,7 @@ mod tests {
             }
         });
         let response = serde_json::to_string(&payload).unwrap();
-        let result = Client::match_response(Ok(response))
+        let result = Client::match_response(Ok(response), false)
             .expect("Should parse new JSON IPC reply with 'result'");
         assert_eq!(result, json!({"version": "0.1.dev"}));
     }
@@ -335,7 +462,7 @@ mod tests {
             }
         });
         let response = serde_json::to_string(&payload).unwrap();
-        let result = Client::match_response(Ok(response))
+        let result = Client::match_response(Ok(response), false)
             .expect("Should parse new JSON IPC reply with 'data'");
         assert_eq!(result, json!({"version": "0.1.dev"}));
     }
@@ -343,7 +470,8 @@ mod tests {
     #[test]
     fn test_match_response_legacy() {
         let response = "[0, {\"version\": \"0.1.dev\"}]".to_string();
-        let result = Client::match_response(Ok(response)).expect("Should parse legacy IPC reply");
+        let result =
+            Client::match_response(Ok(response), false).expect("Should parse legacy IPC reply");
         assert_eq!(result, json!({"version": "0.1.dev"}));
     }
 
@@ -351,38 +479,44 @@ mod tests {
     fn test_match_response_flexible() {
         let legacy_response = "[0, \"ok\"]".to_string();
         let modern_response = json!({"status": 0, "result": "ok"}).to_string();
-        assert_eq!(Client::match_response(Ok(legacy_response)).unwrap(), "ok");
-        assert_eq!(Client::match_response(Ok(modern_response)).unwrap(), "ok");
+        assert_eq!(
+            Client::match_response(Ok(legacy_response), false).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            Client::match_response(Ok(modern_response), false).unwrap(),
+            "ok"
+        );
     }
 
     #[test]
     fn test_match_response_errors() {
-        assert!(Client::match_response(Ok("{invalid".into())).is_err());
-        assert!(Client::match_response(Ok("[]".into())).is_err());
+        assert!(Client::match_response(Ok("{invalid".into()), false).is_err());
+        assert!(Client::match_response(Ok("[]".into()), false).is_err());
 
         let missing_status = json!({"result": "ok"}).to_string();
-        assert!(Client::match_response(Ok(missing_status)).is_err());
+        assert!(Client::match_response(Ok(missing_status), false).is_err());
 
         let bad_status = json!({"status": "error", "result": "ok"}).to_string();
-        assert!(Client::match_response(Ok(bad_status)).is_err());
+        assert!(Client::match_response(Ok(bad_status), false).is_err());
 
         let err_resp = json!({"status": 1, "result": "some error"}).to_string();
-        let res = Client::match_response(Ok(err_resp));
+        let res = Client::match_response(Ok(err_resp), false);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("some error"));
 
         let weird_err = json!({"status": 1, "result": 123}).to_string();
-        assert!(Client::match_response(Ok(weird_err)).is_err());
+        assert!(Client::match_response(Ok(weird_err), false).is_err());
 
         // Qtile "Session locked." style: plain {"error": "..."} object
         let locked = json!({"error": "Session locked."}).to_string();
-        let res = Client::match_response(Ok(locked));
+        let res = Client::match_response(Ok(locked), false);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("Session locked."));
 
         // Legacy array where result is {"error": "..."}
         let locked_legacy = json!([1, {"error": "Session locked."}]).to_string();
-        let res = Client::match_response(Ok(locked_legacy));
+        let res = Client::match_response(Ok(locked_legacy), false);
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("Session locked."));
     }
@@ -429,5 +563,280 @@ mod tests {
     fn test_client_connect_fail() {
         let path = Some(PathBuf::from("/nonexistent/path/qtile/qtilesocket.:0"));
         assert!(Client::connect_with_path(path).is_err());
+    }
+
+    #[test]
+    fn test_find_sockfile_no_display_falls_back_to_wayland0() {
+        // When display, wayland, and x11 are all None and no socket files exist,
+        // the scanner exhausts all defaults and falls back to wayland-0.
+        let sock = find_sockfile_with_env(
+            None,
+            Some("/tmp/qtile-test-no-socket-000".to_string()),
+            None,
+            None,
+        );
+        assert!(sock.to_str().unwrap().ends_with("qtilesocket.wayland-0"));
+    }
+
+    #[test]
+    fn test_send_fails_without_socket() {
+        let prev_xdg = std::env::var("XDG_CACHE_HOME").ok();
+        let prev_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let prev_display = std::env::var("DISPLAY").ok();
+        std::env::set_var("XDG_CACHE_HOME", "/tmp/qtile-no-such-cache-send-test");
+        std::env::set_var("WAYLAND_DISPLAY", "no-such-display-send-99");
+        std::env::remove_var("DISPLAY");
+
+        let result = Client::send("{}".to_string());
+
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+            None => std::env::remove_var("XDG_CACHE_HOME"),
+        }
+        match prev_wayland {
+            Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+            None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        match prev_display {
+            Some(v) => std::env::set_var("DISPLAY", v),
+            None => std::env::remove_var("DISPLAY"),
+        }
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_match_response_unexpected_message_type() {
+        let payload = json!({
+            "message_type": "error",
+            "content": {"detail": "bad"}
+        });
+        let response = serde_json::to_string(&payload).unwrap();
+        let result = Client::match_response(Ok(response), false);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected envelope message_type"));
+    }
+
+    #[test]
+    fn test_match_response_legacy_single_element_ok() {
+        // Array with status=0 and no second element → result is null.
+        let result = Client::match_response(Ok("[0]".to_string()), false);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn test_match_response_legacy_non_number_status() {
+        let result = Client::match_response(Ok(r#"["bad_status"]"#.to_string()), false);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("status is not a number"));
+    }
+
+    #[test]
+    fn test_match_response_unknown_top_level_type() {
+        let result = Client::match_response(Ok("\"just_a_string\"".to_string()), false);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown top-level"));
+    }
+
+    #[test]
+    fn test_match_response_error_result_array() {
+        // format_error_result with an array of strings.
+        let resp = json!({"status": 1, "result": ["error", " details"]}).to_string();
+        let result = Client::match_response(Ok(resp), false);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("error details"), "got: {msg}");
+
+        // format_error_result with an array containing a non-string element.
+        let resp_mixed = json!({"status": 1, "result": ["msg", 42]}).to_string();
+        let result_mixed = Client::match_response(Ok(resp_mixed), false);
+        assert!(result_mixed.is_err());
+        let msg_mixed = result_mixed.unwrap_err().to_string();
+        assert!(msg_mixed.contains("msg42"), "got: {msg_mixed}");
+    }
+
+    #[test]
+    fn test_match_response_error_result_object_no_error_key() {
+        // format_error_result with an object that has no "error" key falls back to JSON.
+        let resp = json!({"status": 1, "result": {"detail": "some info"}}).to_string();
+        let result = Client::match_response(Ok(resp), false);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("detail"), "got: {msg}");
+    }
+
+    #[cfg(feature = "framing")]
+    #[test]
+    fn test_read_frame_rejects_oversized_header() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+
+        let (mut server, client_stream) = UnixStream::pair().unwrap();
+        let mut client = Client::new_from_stream(client_stream, true);
+        let server = thread::spawn(move || {
+            server.write_all(b"{\"er").unwrap();
+        });
+
+        let error = client.read_frame().unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert!(error.to_string().contains("exceeds maximum"));
+    }
+
+    #[cfg(feature = "framing")]
+    #[test]
+    fn test_send_request_framed_success() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let socket_path =
+            std::env::temp_dir().join(format!("qtile-frame-test-{}", std::process::id()));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["message_type"], "command");
+            assert_eq!(
+                request["content"],
+                json!({
+                    "selectors": [],
+                    "name": "status",
+                    "args": [],
+                    "kwargs": {},
+                    "lifted": true
+                })
+            );
+
+            let reply = json!({
+                "message_type": "reply",
+                "content": {"status": 0, "data": "ok"}
+            });
+            let reply = serde_json::to_vec(&reply).unwrap();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+        });
+
+        let response = Client::send_request_with_path(
+            r#"[[], "status", [], {}, true]"#.to_string(),
+            true,
+            Some(socket_path.clone()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+
+        assert_eq!(Client::match_response(Ok(response), true).unwrap(), "ok");
+    }
+
+    #[cfg(feature = "framing")]
+    #[test]
+    fn test_send_request_unframed_falls_back_to_framed() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let socket_path =
+            std::env::temp_dir().join(format!("qtile-frame-fallback-{}", std::process::id()));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert_eq!(request, br#"[[], "status", [], {}, true]"#);
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["content"]["name"], "status");
+
+            let reply = json!({
+                "message_type": "reply",
+                "content": {"status": 0, "data": "ok"}
+            });
+            let reply = serde_json::to_vec(&reply).unwrap();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+        });
+
+        let response = Client::send_request_with_path(
+            r#"[[], "status", [], {}, true]"#.to_string(),
+            false,
+            Some(socket_path.clone()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+
+        assert_eq!(Client::match_response(Ok(response), false).unwrap(), "ok");
+    }
+
+    #[cfg(feature = "framing")]
+    #[test]
+    fn test_send_request_framed_falls_back_to_unframed() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        let socket_path = std::env::temp_dir().join(format!(
+            "qtile-frame-legacy-fallback-{}",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            stream.write_all(b"[0,\"ok\"]").unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            assert_eq!(request, br#"[[], "status", [], {}, true]"#);
+            stream.write_all(b"[0,\"ok\"]").unwrap();
+        });
+
+        let response = Client::send_request_with_path(
+            r#"[[], "status", [], {}, true]"#.to_string(),
+            true,
+            Some(socket_path.clone()),
+        )
+        .unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(socket_path).unwrap();
+
+        assert_eq!(Client::match_response(Ok(response), false).unwrap(), "ok");
     }
 }
