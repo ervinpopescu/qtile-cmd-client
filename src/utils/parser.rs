@@ -126,31 +126,34 @@ impl CommandParser {
         }))
     }
 
-    /// Fetches the list of available commands for the current selectors and returns a help string.
+    /// Fetches the list of available commands and their docstrings in a single IPC call.
     pub fn get_help(
         selectors: &[Vec<Value>],
         object_names: Option<Vec<String>>,
     ) -> anyhow::Result<String> {
-        let commands = CommandParser {
+        let expr = "__import__('json').dumps([[c, self.doc(c)] for c in self.commands()])";
+        let eval_parser = CommandParser {
             selectors: selectors.to_owned(),
-            command: "commands".to_string(),
-            args: vec![],
+            command: "eval".to_string(),
+            args: vec![Value::String(expr.to_string())],
             kwargs: HashMap::new(),
             lifted: true,
         };
-        let data = commands.to_payload()?;
+        let data = eval_parser.to_payload()?;
         let response = Client::send_request(data);
         let result = Client::match_response(response);
 
         match result {
-            Ok(Value::Array(arr)) => {
+            Ok(Value::String(json_str)) => {
+                let entries: Vec<(String, String)> = serde_json::from_str(&json_str)
+                    .context("failed to parse commands/docs JSON")?;
                 let obj_string = object_names
                     .map(|v| v.join(" "))
                     .unwrap_or_else(|| "root".to_owned());
                 let prefix = format!("-o {obj_string} -f ");
-                Self::get_commands_help(selectors.to_owned(), prefix, arr)
+                Self::format_commands_help(&prefix, &entries)
             }
-            Ok(_) => bail!("'commands' result should be an array"),
+            Ok(_) => bail!("'eval' result should be a string"),
             Err(err) => bail!("qtile error: {err}"),
         }
     }
@@ -186,58 +189,10 @@ impl CommandParser {
         Ok(format!("{doc_args} {desc}"))
     }
 
-    /// Batches documentation requests for multiple commands into a single IPC call for performance.
-    fn get_commands_help(
-        selectors: Vec<Vec<Value>>,
-        prefix: String,
-        arr: Vec<Value>,
-    ) -> anyhow::Result<String> {
-        let commands = arr
-            .iter()
-            .map(|s| {
-                s.as_str()
-                    .map(|s| s.to_owned())
-                    .context("command name is not a string")
-            })
-            .collect::<anyhow::Result<Vec<String>>>()?;
-
-        // Use a unique separator to batch docstrings into a single string.
-        // This avoids issues with Qtile's IPC returning stringified lists.
-        let sep = "\u{0001}";
-        // Build a Python list literal from command names, escaping only the two
-        // characters that matter inside Python single-quoted strings: `\` and `'`.
-        let py_list: String = {
-            let escaped: Vec<String> = commands
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\\', "\\\\").replace('\'', "\\'")))
-                .collect();
-            format!("[{}]", escaped.join(", "))
-        };
-        let join_expr = format!("'{sep}'.join([self.doc(cmd) for cmd in {py_list}])");
-        let eval_parser = CommandParser {
-            selectors: selectors.clone(),
-            command: "eval".to_string(),
-            args: vec![Value::String(join_expr)],
-            kwargs: HashMap::new(),
-            lifted: true,
-        };
-
-        let data = eval_parser.to_payload()?;
-        let result = Client::match_response(Client::send_request(data))?;
-
-        let docs_str = result.as_str().context("eval result should be a string")?;
-        let docs: Vec<&str> = docs_str.split(sep).collect();
-
-        if docs.len() != commands.len() {
-            bail!(
-                "eval result length mismatch: expected {}, got {}",
-                commands.len(),
-                docs.len()
-            );
-        }
-
-        let mut output: Vec<[String; 3]> = vec![];
-        for (cmd, doc_str) in commands.iter().zip(docs.iter()) {
+    /// Formats command/docstring pairs into the help listing.
+    fn format_commands_help(prefix: &str, entries: &[(String, String)]) -> anyhow::Result<String> {
+        let mut output: Vec<[String; 3]> = Vec::with_capacity(entries.len());
+        for (cmd, doc_str) in entries {
             let (sig, desc) = Self::split_docstring(doc_str)?;
             output.push([format!("{prefix}{cmd}"), sig, desc]);
         }
