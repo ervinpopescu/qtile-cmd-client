@@ -328,5 +328,198 @@ mod tests {
             out,
             "{\n  \"z\": \"caf\\u00e9 \\u65e5\\u672c\\u8a9e\",\n  \"a\": []\n}"
         );
+
+        let complex = json!({
+            "n": null,
+            "t": true,
+            "f": false,
+            "num": 42,
+            "arr": [1, {"empty": {}}],
+        });
+        let mut out2 = String::new();
+        format_python_json(&complex, 0, &mut out2);
+        assert_eq!(
+            out2,
+            "{\n  \"n\": null,\n  \"t\": true,\n  \"f\": false,\n  \"num\": 42,\n  \"arr\": [\n    1,\n    {\n      \"empty\": {}\n    }\n  ]\n}"
+        );
+    }
+
+    #[test]
+    fn test_py_repr_str() {
+        assert_eq!(py_repr_str("abc"), "'abc'");
+        assert_eq!(py_repr_str("it's"), "\"it's\"");
+        assert_eq!(py_repr_str("a'b\"c"), "'a\\'b\"c'");
+        assert_eq!(py_repr_str("a\\b"), "'a\\\\b'");
+        assert_eq!(py_repr_str("it's\\x"), "\"it's\\\\x\"");
+    }
+
+    #[test]
+    fn test_format_cmd_obj_stdout_error_and_printed_error() {
+        assert_eq!(PrintedError.to_string(), "command failed");
+
+        let invalid: anyhow::Error = CmdObjError::InvalidObject {
+            display: "bad".into(),
+            object_path: "nope".into(),
+        }
+        .into();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&invalid, Some("info"), &[]),
+            Some("Specified object does not exist: nope".into())
+        );
+
+        let missing: anyhow::Error = CmdObjError::MissingSelector {
+            object_name: "bar".into(),
+        }
+        .into();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&missing, None, &[]),
+            Some("['bar'] object needs a specified identifier e.g. '-o bar top'.".into())
+        );
+
+        let no_cmd =
+            utils::ipc::Client::match_response(Ok(r#"[1, "No such command"]"#.into())).unwrap_err();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&no_cmd, Some("foo"), &[]),
+            Some("error: Sorry no function  foo".into())
+        );
+
+        let runtime = utils::ipc::Client::match_response(Ok(r#"[1, "boom"]"#.into())).unwrap_err();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&runtime, Some("foo"), &[]),
+            Some("error: Command 'foo' returned error: boom".into())
+        );
+
+        let bad_args =
+            utils::ipc::Client::match_response(Ok(r#"[2, "wrong arity"]"#.into())).unwrap_err();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&bad_args, Some("foo"), &["it's".into(), "x".into()]),
+            Some("error: Sorry cannot run function 'foo' with arguments [\"it's\", 'x']: wrong arity".into())
+        );
+
+        let unknown_code =
+            utils::ipc::Client::match_response(Ok(r#"[3, "other"]"#.into())).unwrap_err();
+        assert_eq!(
+            format_cmd_obj_stdout_error(&unknown_code, Some("foo"), &[]),
+            None
+        );
+        assert_eq!(format_cmd_obj_stdout_error(&unknown_code, None, &[]), None);
+
+        let other = anyhow::anyhow!("plain error");
+        assert_eq!(format_cmd_obj_stdout_error(&other, Some("foo"), &[]), None);
+    }
+
+    fn with_mock_socket(response: &str) -> (std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qticc-main-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let reply = response.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            req
+        });
+        (sock_path, handle)
+    }
+
+    #[test]
+    fn test_run_with_mock_socket_variants() {
+        // Null result (non-json) succeeds silently
+        let (sock, handle) = with_mock_socket("[0, null]");
+        let res = run(Args {
+            command: Commands::CmdObj {
+                object: None,
+                function: Some("noop".into()),
+                args: None,
+                kwargs: Some(vec!["k=v".into()]),
+                info: false,
+                socket: Some(sock.clone()),
+                json: false,
+            },
+        });
+        let req = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(res.is_ok());
+        assert!(req.contains("\"k\":\"v\""));
+
+        // Non-null JSON value (non-json) formats via format_python_json
+        let (sock, handle) = with_mock_socket(r#"[0, {"ok": true}]"#);
+        let res = run(Args {
+            command: Commands::CmdObj {
+                object: None,
+                function: Some("info".into()),
+                args: None,
+                kwargs: None,
+                info: false,
+                socket: Some(sock.clone()),
+                json: false,
+            },
+        });
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(res.is_ok());
+
+        // Text result (info=true)
+        let (sock, handle) = with_mock_socket(r#"[0, "status()\nShow status"]"#);
+        let res = run(Args {
+            command: Commands::CmdObj {
+                object: None,
+                function: Some("status".into()),
+                args: None,
+                kwargs: None,
+                info: true,
+                socket: Some(sock.clone()),
+                json: false,
+            },
+        });
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(res.is_ok());
+
+        // Invalid kwargs returns non-PrintedError
+        let err = run(Args {
+            command: Commands::CmdObj {
+                object: None,
+                function: Some("info".into()),
+                args: None,
+                kwargs: Some(vec!["bad".into()]),
+                info: false,
+                socket: None,
+                json: false,
+            },
+        })
+        .unwrap_err();
+        assert!(!err.is::<PrintedError>());
+
+        // Unknown error code returns raw error (not PrintedError)
+        let (sock, handle) = with_mock_socket(r#"[3, "weird"]"#);
+        let err = run(Args {
+            command: Commands::CmdObj {
+                object: None,
+                function: Some("odd".into()),
+                args: None,
+                kwargs: None,
+                info: false,
+                socket: Some(sock.clone()),
+                json: false,
+            },
+        })
+        .unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(!err.is::<PrintedError>());
+        assert!(err.to_string().contains("weird"));
     }
 }

@@ -356,6 +356,16 @@ mod tests {
 
         let sock_x11 = find_sockfile_with_env(None, cache, None, Some(":1.0".into()));
         assert!(sock_x11.to_str().unwrap().contains("qtilesocket.:1.0"));
+
+        let sock_default = find_sockfile_with_env(Some(":0".to_string()), None, None, None);
+        assert!(sock_default
+            .to_str()
+            .unwrap()
+            .ends_with(".cache/qtile/qtilesocket.:0"));
+
+        let sock_empty_xdg =
+            find_sockfile_with_env(Some(":0".to_string()), Some(String::new()), None, None);
+        assert_eq!(sock_empty_xdg, sock_default);
     }
 
     #[test]
@@ -433,6 +443,60 @@ mod tests {
         let res = Client::match_response(Ok(locked_legacy));
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("Session locked."));
+
+        // Array result joins strings and stringified items
+        let arr_err = json!([1, ["err: ", 42, " detail"]]).to_string();
+        let err = Client::match_response(Ok(arr_err)).unwrap_err();
+        let qerr = err.downcast_ref::<QtileError>().unwrap();
+        assert_eq!(qerr.code, 1);
+        assert_eq!(qerr.message, "err: 42 detail");
+        assert_eq!(
+            qerr.to_string(),
+            "ipc.Client: response_code = 1:\nerr: 42 detail"
+        );
+
+        // Object result without string "error" field formats as pretty JSON
+        let obj_err = json!([2, {"detail": "bad"}]).to_string();
+        let err = Client::match_response(Ok(obj_err)).unwrap_err();
+        let qerr = err.downcast_ref::<QtileError>().unwrap();
+        assert_eq!(qerr.code, 2);
+        assert!(qerr.message.contains("\"detail\": \"bad\""));
+        assert!(qerr
+            .to_string()
+            .starts_with("ipc.Client: response_code = 2:\n"));
+    }
+
+    #[test]
+    fn test_send_request_to_round_trip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qticc-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).unwrap();
+            stream.write_all(br#"[0, "pong"]"#).unwrap();
+            req
+        });
+
+        let resp =
+            Client::send_request_to(Some(&sock_path), "[[],\"ping\",[],{},true]".into()).unwrap();
+        let received = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(received, "[[],\"ping\",[],{},true]");
+        assert_eq!(resp, r#"[0, "pong"]"#);
     }
 
     #[test]

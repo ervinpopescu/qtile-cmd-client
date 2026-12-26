@@ -683,4 +683,230 @@ mod tests {
         let res = CommandParser::get_help(&[], None);
         assert!(res.is_ok());
     }
+
+    fn with_mock_socket(response: &str) -> (std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qticc-parser-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let reply = response.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            req
+        });
+        (sock_path, handle)
+    }
+
+    #[test]
+    fn test_cmd_obj_error_display() {
+        let invalid = CmdObjError::InvalidObject {
+            display: "unknown obj".into(),
+            object_path: "nope".into(),
+        };
+        assert_eq!(invalid.to_string(), "unknown obj");
+
+        let missing = CmdObjError::MissingSelector {
+            object_name: "bar".into(),
+        };
+        assert_eq!(
+            missing.to_string(),
+            "['bar'] object needs a specified identifier e.g. '-o bar top'."
+        );
+    }
+
+    #[test]
+    fn test_from_params_invalid_object() {
+        let err = CommandParser::from_params(
+            Some(vec!["nonexistent".into()]),
+            Some("info".into()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .err()
+        .expect("expected InvalidObject error");
+        let cmd_err = err.downcast_ref::<CmdObjError>().unwrap();
+        assert!(matches!(
+            cmd_err,
+            CmdObjError::InvalidObject { object_path, .. } if object_path == "nonexistent"
+        ));
+    }
+
+    #[test]
+    fn test_from_params_with_socket_info_help_and_args() {
+        // info=true fetches docstring via `doc`
+        let (sock, handle) = with_mock_socket(r#"[0, "status(verbose)\nShow status"]"#);
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .unwrap();
+        let req = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(req.contains("\"doc\""));
+        match action {
+            CommandAction::Help(text) => assert_eq!(text, "status(verbose) Show status"),
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // info=true rejects non-string doc result
+        let (sock, handle) = with_mock_socket("[0, 42]");
+        let err = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("doc result not a string"));
+
+        // info=true surfaces qtile error
+        let (sock, handle) = with_mock_socket(r#"[1, "no doc"]"#);
+        let err = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("no doc"));
+
+        // `-f help` returns formatted help from single eval call
+        let (sock, handle) = with_mock_socket(
+            r#"[0, "[[\"commands\", \"commands()\\nList\"], [\"doc\", \"doc(n)\\nDoc\"]]"]"#,
+        );
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("help".into()),
+            None,
+            None,
+            None,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+        let req = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(req.contains("\"eval\""));
+        match action {
+            CommandAction::Help(text) => {
+                assert_eq!(
+                    text,
+                    "-o root -f commands \t  List\n-o root -f doc      \t* Doc"
+                );
+            }
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // No `-f` with empty command list returns empty help string
+        let (sock, handle) = with_mock_socket(r#"[0, "[]"]"#);
+        let action = CommandParser::from_params_with_socket(
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        match action {
+            CommandAction::Help(text) => assert_eq!(text, ""),
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // Execute preserves CLI args as strings
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("go".into()),
+            Some(vec!["007".into(), "42".into()]),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        match action {
+            CommandAction::Execute(p) => {
+                assert_eq!(
+                    p.args,
+                    vec![Value::String("007".into()), Value::String("42".into())]
+                );
+            }
+            CommandAction::Help(_) => panic!("expected Execute"),
+        }
+    }
+
+    #[test]
+    fn test_get_help_with_socket_errors() {
+        // Invalid JSON from eval
+        let (sock, handle) = with_mock_socket(r#"[0, "{bad"]"#);
+        let err = CommandParser::get_help_with_socket(&[], None, Some(&sock)).unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err
+            .to_string()
+            .contains("failed to parse commands/docs JSON"));
+
+        // Non-string eval result
+        let (sock, handle) = with_mock_socket("[0, 123]");
+        let err = CommandParser::get_help_with_socket(&[], None, Some(&sock)).unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("'eval' result should be a string"));
+
+        // Code 1 with single object name maps to MissingSelector
+        let (sock, handle) = with_mock_socket(r#"[1, "missing selector"]"#);
+        let err = CommandParser::get_help_with_socket(&[], Some(vec!["bar".into()]), Some(&sock))
+            .unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert_eq!(
+            err.downcast_ref::<CmdObjError>(),
+            Some(&CmdObjError::MissingSelector {
+                object_name: "bar".into()
+            })
+        );
+
+        // Other qtile error wraps message
+        let (sock, handle) = with_mock_socket(r#"[2, "boom"]"#);
+        let err = CommandParser::get_help_with_socket(&[], Some(vec!["bar".into()]), Some(&sock))
+            .unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("qtile error:"));
+    }
 }
