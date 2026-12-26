@@ -1,15 +1,42 @@
 use crate::utils::{
     graph::{ObjectType, OBJECTS},
-    ipc::Client,
+    ipc::{Client, QtileError},
 };
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use serde_json::Value;
-use std::{collections::HashMap, str::FromStr};
-use strum::Display;
+use std::{collections::HashMap, path::Path, str::FromStr};
 
-#[derive(PartialEq, Debug, Display)]
+/// Structured CLI compatibility error for `cmd-obj`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdObjError {
+    InvalidObject {
+        display: String,
+        object_path: String,
+    },
+    MissingSelector {
+        object_name: String,
+    },
+}
+
+impl std::fmt::Display for CmdObjError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidObject { display, .. } => f.write_str(display),
+            Self::MissingSelector { object_name } => {
+                write!(
+                    f,
+                    "['{object_name}'] object needs a specified identifier e.g. '-o bar top'."
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CmdObjError {}
+
+#[derive(PartialEq, Debug)]
 pub(crate) enum NumberOrString {
     Uint(u32),
     String(String),
@@ -26,17 +53,9 @@ impl FromStr for NumberOrString {
     }
 }
 
-/// Converts a string argument to a typed JSON Value.
-/// Tries i64, then f64, then falls back to a JSON string.
-fn string_arg_to_value(s: &str) -> Value {
-    if let Ok(n) = s.parse::<i64>() {
-        return Value::Number(Number::from(n));
-    }
-    if let Ok(f) = s.parse::<f64>() {
-        if let Some(n) = Number::from_f64(f) {
-            return Value::Number(n);
-        }
-    }
+/// Converts a CLI string argument to a JSON string so Qtile's `lift_args`
+/// applies the target parameter's type annotation (matching `qtile cmd-obj`).
+fn cli_arg_to_value(s: &str) -> Value {
     Value::String(s.to_owned())
 }
 
@@ -83,13 +102,33 @@ impl CommandParser {
         lifted: Option<bool>,
         info: bool,
     ) -> anyhow::Result<CommandAction> {
+        Self::from_params_with_socket(object, function, args, kwargs, lifted, info, None)
+    }
+
+    /// Creates a [`CommandAction`] using an optional explicit IPC socket path.
+    pub fn from_params_with_socket(
+        object: Option<Vec<String>>,
+        function: Option<String>,
+        args: Option<Vec<String>>,
+        kwargs: Option<HashMap<String, Value>>,
+        lifted: Option<bool>,
+        info: bool,
+        socket: Option<&Path>,
+    ) -> anyhow::Result<CommandAction> {
         let command: String;
         let mut args_to_be_sent: Vec<Value> = vec![];
         let kwargs: HashMap<String, Value> = kwargs.unwrap_or_default();
         let lifted = lifted.unwrap_or(true);
 
+        let object_names = object.clone();
         let selectors = if let Some(v) = object {
-            Self::get_object(v)?
+            let joined = v.join(" ");
+            Self::get_object(v).map_err(|e| {
+                anyhow::Error::new(CmdObjError::InvalidObject {
+                    display: e.to_string(),
+                    object_path: joined,
+                })
+            })?
         } else {
             vec![]
         };
@@ -99,23 +138,32 @@ impl CommandParser {
                 if info {
                     let info_cmd = s.to_owned();
                     let info_text = format!(
-                        "{} {}",
+                        "{}{}",
                         s,
-                        Self::get_formatted_info(selectors.clone(), &info_cmd, true, false,)?
+                        Self::get_formatted_info_with_socket(
+                            selectors.clone(),
+                            &info_cmd,
+                            true,
+                            false,
+                            socket,
+                        )?
                     );
                     return Ok(CommandAction::Help(info_text));
+                } else if s == "help" {
+                    let help = Self::get_help_with_socket(&selectors, object_names, socket)?;
+                    return Ok(CommandAction::Help(help));
                 } else {
                     command = s.to_owned();
                 }
             }
             None => {
-                let help = Self::get_help(&selectors, None)?;
+                let help = Self::get_help_with_socket(&selectors, object_names, socket)?;
                 return Ok(CommandAction::Help(help));
             }
         }
 
         if let Some(args) = args {
-            args_to_be_sent = args.iter().map(|s| string_arg_to_value(s)).collect();
+            args_to_be_sent = args.iter().map(|s| cli_arg_to_value(s)).collect();
         };
 
         Ok(CommandAction::Execute(Self {
@@ -127,32 +175,56 @@ impl CommandParser {
         }))
     }
 
-    /// Fetches the list of available commands for the current selectors and returns a help string.
+    /// Fetches the list of available commands and their docstrings in a single IPC call.
     pub fn get_help(
         selectors: &[Vec<Value>],
         object_names: Option<Vec<String>>,
     ) -> anyhow::Result<String> {
-        let commands = CommandParser {
+        Self::get_help_with_socket(selectors, object_names, None)
+    }
+
+    /// Fetches the list of available commands using an optional explicit IPC socket path.
+    pub fn get_help_with_socket(
+        selectors: &[Vec<Value>],
+        object_names: Option<Vec<String>>,
+        socket: Option<&Path>,
+    ) -> anyhow::Result<String> {
+        let expr = "__import__('json').dumps([[c, self.doc(c)] for c in self.commands()])";
+        let eval_parser = CommandParser {
             selectors: selectors.to_owned(),
-            command: "commands".to_string(),
-            args: vec![],
+            command: "eval".to_string(),
+            args: vec![Value::String(expr.to_string())],
             kwargs: HashMap::new(),
             lifted: true,
         };
-        let data = commands.to_payload()?;
-        let response = Client::send_request(data);
+        let data = eval_parser.to_payload()?;
+        let response = Client::send_request_to(socket, data);
         let result = Client::match_response(response);
 
         match result {
-            Ok(Value::Array(arr)) => {
+            Ok(Value::String(json_str)) => {
+                let entries: Vec<(String, String)> = serde_json::from_str(&json_str)
+                    .context("failed to parse commands/docs JSON")?;
                 let obj_string = object_names
                     .map(|v| v.join(" "))
                     .unwrap_or_else(|| "root".to_owned());
                 let prefix = format!("-o {obj_string} -f ");
-                Self::get_commands_help(selectors.to_owned(), prefix, arr)
+                Self::format_commands_help(&prefix, &entries)
             }
-            Ok(_) => bail!("'commands' result should be an array"),
-            Err(err) => bail!("qtile error: {err}"),
+            Ok(_) => bail!("'eval' result should be a string"),
+            Err(err) => {
+                if let (Some(names), Some(qerr)) =
+                    (object_names.as_deref(), err.downcast_ref::<QtileError>())
+                {
+                    if names.len() == 1 && qerr.code == 1 {
+                        return Err(CmdObjError::MissingSelector {
+                            object_name: names[0].clone(),
+                        }
+                        .into());
+                    }
+                }
+                bail!("qtile error: {err}")
+            }
         }
     }
 
@@ -184,82 +256,35 @@ impl CommandParser {
         } else {
             &sig
         };
-        Ok(format!("{doc_args} {desc}"))
+        Ok(format!("{doc_args} {desc}").trim_end().to_string())
     }
 
-    /// Batches documentation requests for multiple commands into a single IPC call for performance.
-    fn get_commands_help(
-        selectors: Vec<Vec<Value>>,
-        prefix: String,
-        arr: Vec<Value>,
-    ) -> anyhow::Result<String> {
-        let commands = arr
-            .iter()
-            .map(|s| {
-                s.as_str()
-                    .map(|s| s.to_owned())
-                    .context("command name is not a string")
-            })
-            .collect::<anyhow::Result<Vec<String>>>()?;
-
-        // Use a unique separator to batch docstrings into a single string.
-        // This avoids issues with Qtile's IPC returning stringified lists.
-        let sep = "\u{0001}";
-        // Build a Python list literal from command names, escaping only the two
-        // characters that matter inside Python single-quoted strings: `\` and `'`.
-        let py_list: String = {
-            let escaped: Vec<String> = commands
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\\', "\\\\").replace('\'', "\\'")))
-                .collect();
-            format!("[{}]", escaped.join(", "))
-        };
-        let join_expr = format!("'{sep}'.join([self.doc(cmd) for cmd in {py_list}])");
-        let eval_parser = CommandParser {
-            selectors: selectors.clone(),
-            command: "eval".to_string(),
-            args: vec![Value::String(join_expr)],
-            kwargs: HashMap::new(),
-            lifted: true,
-        };
-
-        let data = eval_parser.to_payload()?;
-        let result = Client::match_response(Client::send_request(data))?;
-
-        let docs_str = result.as_str().context("eval result should be a string")?;
-        let docs: Vec<&str> = docs_str.split(sep).collect();
-
-        if docs.len() != commands.len() {
-            bail!(
-                "eval result length mismatch: expected {}, got {}",
-                commands.len(),
-                docs.len()
-            );
+    /// Formats command/docstring pairs to match `qtile cmd-obj` output.
+    fn format_commands_help(prefix: &str, entries: &[(String, String)]) -> anyhow::Result<String> {
+        if entries.is_empty() {
+            return Ok(String::new());
+        }
+        let mut output: Vec<(String, String)> = Vec::with_capacity(entries.len());
+        for (cmd, doc_str) in entries {
+            let doc_args = Self::parse_docstring(doc_str, true, true)?;
+            output.push((format!("{prefix}{cmd}"), doc_args));
         }
 
-        let mut output: Vec<[String; 3]> = vec![];
-        for (cmd, doc_str) in commands.iter().zip(docs.iter()) {
-            let (sig, desc) = Self::split_docstring(doc_str)?;
-            output.push([format!("{prefix}{cmd}"), sig, desc]);
-        }
-
-        let max_cmd = output.iter().map(|r| r[0].len()).max().unwrap_or(0);
-        let indent = " ".repeat(max_cmd + 2);
-        let mut help_str = String::new();
-        for [cmd, sig, desc] in output {
-            help_str.push_str(&format!("{cmd:<max_cmd$}  {sig}\n"));
-            if !desc.is_empty() {
-                help_str.push_str(&format!("{indent}{desc}\n"));
-            }
-        }
-        Ok(help_str)
+        let max_cmd = output.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+        let width = max_cmd + 1;
+        let lines: Vec<String> = output
+            .into_iter()
+            .map(|(cmd, doc_args)| format!("{cmd:<width$}\t{doc_args}"))
+            .collect();
+        Ok(lines.join("\n"))
     }
 
-    fn get_formatted_info(
+    fn get_formatted_info_with_socket(
         selectors: Vec<Vec<Value>>,
         cmd: &str,
         args: bool,
         short: bool,
+        socket: Option<&Path>,
     ) -> anyhow::Result<String> {
         let commands = CommandParser {
             selectors: selectors.clone(),
@@ -269,7 +294,7 @@ impl CommandParser {
             lifted: true,
         };
         let data = commands.to_payload()?;
-        let response = Client::send_request(data);
+        let response = Client::send_request_to(socket, data);
         match Client::match_response(response) {
             Ok(res) => {
                 let doc = res.as_str().context("doc result not a string")?;
@@ -496,6 +521,25 @@ mod tests {
 
         let parsed_short = CommandParser::parse_docstring(doc, true, true).unwrap();
         assert_eq!(parsed_short, "* This is a test command.");
+
+        let empty_desc_no_args = CommandParser::parse_docstring("cmd()\n", true, true).unwrap();
+        assert_eq!(empty_desc_no_args, "");
+    }
+
+    #[test]
+    fn test_format_commands_help_matches_qtile() {
+        let entries = vec![
+            (
+                "commands".to_string(),
+                "commands()\nList commands".to_string(),
+            ),
+            ("doc".to_string(), "doc(name)\nShow doc".to_string()),
+        ];
+        let out = CommandParser::format_commands_help("-o core -f ", &entries).unwrap();
+        assert_eq!(
+            out,
+            "-o core -f commands \t  List commands\n-o core -f doc      \t* Show doc"
+        );
     }
 
     #[test]
@@ -553,15 +597,13 @@ mod tests {
     }
 
     #[test]
-    fn test_string_arg_to_value() {
-        assert_eq!(string_arg_to_value("42"), Value::Number(42.into()));
+    fn test_cli_arg_to_value_preserves_strings() {
+        assert_eq!(cli_arg_to_value("42"), Value::String("42".into()));
+        assert_eq!(cli_arg_to_value("007"), Value::String("007".into()));
+        assert_eq!(cli_arg_to_value("-5"), Value::String("-5".into()));
+        assert_eq!(cli_arg_to_value("hello"), Value::String("hello".into()));
         assert_eq!(
-            string_arg_to_value("-5"),
-            Value::Number(Number::from(-5_i64))
-        );
-        assert_eq!(string_arg_to_value("hello"), Value::String("hello".into()));
-        assert_eq!(
-            string_arg_to_value("/path/to/file"),
+            cli_arg_to_value("/path/to/file"),
             Value::String("/path/to/file".into())
         );
     }
@@ -622,10 +664,10 @@ mod tests {
             CommandParser::from_params(None, None, None, None, None, false).unwrap();
         assert!(matches!(action_no_func, CommandAction::Help(_)));
 
-        // A function literally named "help" must be dispatched as Execute, not intercepted
+        // `-f help` matches `qtile cmd-obj` by listing available commands
         let action_help =
             CommandParser::from_params(None, Some("help".into()), None, None, None, false).unwrap();
-        assert!(matches!(action_help, CommandAction::Execute(_)));
+        assert!(matches!(action_help, CommandAction::Help(_)));
 
         // Info action
         let action_info =
@@ -640,5 +682,231 @@ mod tests {
         // In the coverage env, qtile is running, so this should succeed.
         let res = CommandParser::get_help(&[], None);
         assert!(res.is_ok());
+    }
+
+    fn with_mock_socket(response: &str) -> (std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qticc-parser-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let reply = response.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            req
+        });
+        (sock_path, handle)
+    }
+
+    #[test]
+    fn test_cmd_obj_error_display() {
+        let invalid = CmdObjError::InvalidObject {
+            display: "unknown obj".into(),
+            object_path: "nope".into(),
+        };
+        assert_eq!(invalid.to_string(), "unknown obj");
+
+        let missing = CmdObjError::MissingSelector {
+            object_name: "bar".into(),
+        };
+        assert_eq!(
+            missing.to_string(),
+            "['bar'] object needs a specified identifier e.g. '-o bar top'."
+        );
+    }
+
+    #[test]
+    fn test_from_params_invalid_object() {
+        let err = CommandParser::from_params(
+            Some(vec!["nonexistent".into()]),
+            Some("info".into()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .err()
+        .expect("expected InvalidObject error");
+        let cmd_err = err.downcast_ref::<CmdObjError>().unwrap();
+        assert!(matches!(
+            cmd_err,
+            CmdObjError::InvalidObject { object_path, .. } if object_path == "nonexistent"
+        ));
+    }
+
+    #[test]
+    fn test_from_params_with_socket_info_help_and_args() {
+        // info=true fetches docstring via `doc`
+        let (sock, handle) = with_mock_socket(r#"[0, "status(verbose)\nShow status"]"#);
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .unwrap();
+        let req = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(req.contains("\"doc\""));
+        match action {
+            CommandAction::Help(text) => assert_eq!(text, "status(verbose) Show status"),
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // info=true rejects non-string doc result
+        let (sock, handle) = with_mock_socket("[0, 42]");
+        let err = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("doc result not a string"));
+
+        // info=true surfaces qtile error
+        let (sock, handle) = with_mock_socket(r#"[1, "no doc"]"#);
+        let err = CommandParser::from_params_with_socket(
+            None,
+            Some("status".into()),
+            None,
+            None,
+            None,
+            true,
+            Some(&sock),
+        )
+        .err()
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("no doc"));
+
+        // `-f help` returns formatted help from single eval call
+        let (sock, handle) = with_mock_socket(
+            r#"[0, "[[\"commands\", \"commands()\\nList\"], [\"doc\", \"doc(n)\\nDoc\"]]"]"#,
+        );
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("help".into()),
+            None,
+            None,
+            None,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+        let req = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(req.contains("\"eval\""));
+        match action {
+            CommandAction::Help(text) => {
+                assert_eq!(
+                    text,
+                    "-o root -f commands \t  List\n-o root -f doc      \t* Doc"
+                );
+            }
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // No `-f` with empty command list returns empty help string
+        let (sock, handle) = with_mock_socket(r#"[0, "[]"]"#);
+        let action = CommandParser::from_params_with_socket(
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        match action {
+            CommandAction::Help(text) => assert_eq!(text, ""),
+            CommandAction::Execute(_) => panic!("expected Help"),
+        }
+
+        // Execute preserves CLI args as strings
+        let action = CommandParser::from_params_with_socket(
+            None,
+            Some("go".into()),
+            Some(vec!["007".into(), "42".into()]),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        match action {
+            CommandAction::Execute(p) => {
+                assert_eq!(
+                    p.args,
+                    vec![Value::String("007".into()), Value::String("42".into())]
+                );
+            }
+            CommandAction::Help(_) => panic!("expected Execute"),
+        }
+    }
+
+    #[test]
+    fn test_get_help_with_socket_errors() {
+        // Invalid JSON from eval
+        let (sock, handle) = with_mock_socket(r#"[0, "{bad"]"#);
+        let err = CommandParser::get_help_with_socket(&[], None, Some(&sock)).unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err
+            .to_string()
+            .contains("failed to parse commands/docs JSON"));
+
+        // Non-string eval result
+        let (sock, handle) = with_mock_socket("[0, 123]");
+        let err = CommandParser::get_help_with_socket(&[], None, Some(&sock)).unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("'eval' result should be a string"));
+
+        // Code 1 with single object name maps to MissingSelector
+        let (sock, handle) = with_mock_socket(r#"[1, "missing selector"]"#);
+        let err = CommandParser::get_help_with_socket(&[], Some(vec!["bar".into()]), Some(&sock))
+            .unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert_eq!(
+            err.downcast_ref::<CmdObjError>(),
+            Some(&CmdObjError::MissingSelector {
+                object_name: "bar".into()
+            })
+        );
+
+        // Other qtile error wraps message
+        let (sock, handle) = with_mock_socket(r#"[2, "boom"]"#);
+        let err = CommandParser::get_help_with_socket(&[], Some(vec!["bar".into()]), Some(&sock))
+            .unwrap_err();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        assert!(err.to_string().contains("qtile error:"));
     }
 }
