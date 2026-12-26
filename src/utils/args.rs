@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 /// qtile-cmd-client (qticc) — fast Rust replacement for `qtile cmd-obj`
@@ -37,12 +39,24 @@ pub enum Commands {
         #[arg(short, long, num_args = 1, default_value = None)]
         /// Select function to execute.
         function: Option<String>,
-        #[arg(short, long, num_args = 1.., default_value = None)]
+        #[arg(short, long, num_args = 1.., default_value = None, allow_negative_numbers = true)]
         /// Set arguments supplied to function.
         args: Option<Vec<String>>,
+        #[arg(
+            short,
+            long,
+            num_args = 1..,
+            value_name = "KEY=VALUE",
+            default_value = None
+        )]
+        /// Set keyword arguments as key=value pairs.
+        kwargs: Option<Vec<String>>,
         #[arg(short, long, num_args = 0, requires = "function")]
         /// With `-f`/`--function` prints documentation for the named function.
         info: bool,
+        #[arg(short, long, value_name = "SOCKET", default_value = None)]
+        /// Use specified socket for IPC.
+        socket: Option<PathBuf>,
         #[arg(short, long, num_args = 0)]
         /// Output the result as JSON.
         json: bool,
@@ -129,6 +143,37 @@ mod tests {
     fn test_info_requires_function() {
         // --info without -f must be rejected at parse time
         assert!(Args::try_parse_from(["qticc", "cmd-obj", "--info"]).is_err());
+    }
+
+    #[test]
+    fn test_parse_kwargs_socket_and_negative_arg() {
+        let args = Args::try_parse_from([
+            "qticc",
+            "cmd-obj",
+            "-s",
+            "/tmp/q.sock",
+            "-f",
+            "eval",
+            "-a",
+            "-5",
+            "-k",
+            "name=group",
+        ])
+        .unwrap();
+        match args.command {
+            Commands::CmdObj {
+                socket,
+                args,
+                kwargs,
+                ..
+            } => {
+                assert_eq!(socket, Some(PathBuf::from("/tmp/q.sock")));
+                assert_eq!(args, Some(vec!["-5".into()]));
+                assert_eq!(kwargs, Some(vec!["name=group".into()]));
+            }
+            #[cfg(feature = "repl")]
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

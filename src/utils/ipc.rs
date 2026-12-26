@@ -1,12 +1,28 @@
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
+
+/// Structured error returned by Qtile's IPC command server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QtileError {
+    pub code: u64,
+    pub message: String,
+    formatted: String,
+}
+
+impl std::fmt::Display for QtileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.formatted)
+    }
+}
+
+impl std::error::Error for QtileError {}
 
 fn default_cache_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -102,7 +118,12 @@ impl Client {
 
     /// Send a message and get a response using a one-off connection.
     pub fn send_request(data: String) -> anyhow::Result<String> {
-        let mut client = Self::connect()?;
+        Self::send_request_to(None, data)
+    }
+
+    /// Send a message to an explicit socket path (or the discovered default when `None`).
+    pub fn send_request_to(path: Option<&Path>, data: String) -> anyhow::Result<String> {
+        let mut client = Self::connect_with_path(path.map(Path::to_path_buf))?;
         client.stream.write_all(data.as_bytes())?;
 
         // Issue 2: ENOTCONN / BrokenPipe from shutdown means the server already closed
@@ -209,7 +230,7 @@ impl Client {
                         let n = n.as_u64().context("ipc.Client: invalid status code")?;
                         match n {
                             0 => Ok(result.clone()),
-                            n => bail!("{}", Self::format_error_result(result, n)),
+                            n => Err(Self::error_from_result(result, n).into()),
                         }
                     }
                     _ => bail!("ipc.Client: status is not a number: {status:?}"),
@@ -232,7 +253,7 @@ impl Client {
                         let n = n.as_u64().context("ipc.Client: invalid status code")?;
                         match n {
                             0 => Ok(result.clone()),
-                            n => bail!("{}", Self::format_error_result(result, n)),
+                            n => Err(Self::error_from_result(result, n).into()),
                         }
                     }
                     _ => bail!("ipc.Client: status is not a number: {status:?}"),
@@ -242,12 +263,13 @@ impl Client {
         }
     }
 
-    fn format_error_result(result: &Value, code: u64) -> String {
-        match result {
-            Value::String(s) => format!("ipc.Client: response_code = {code}:\n{s}"),
+    fn error_from_result(result: &Value, code: u64) -> QtileError {
+        let (message, formatted) = match result {
+            Value::String(s) => (
+                s.clone(),
+                format!("ipc.Client: response_code = {code}:\n{s}"),
+            ),
             Value::Array(arr) => {
-                // Issue 7: preserve non-string values (numbers, booleans, objects, null)
-                // by falling back to JSON rendering instead of silently discarding them.
                 let msg = arr
                     .iter()
                     .map(|v| {
@@ -257,16 +279,34 @@ impl Client {
                     })
                     .collect::<Vec<_>>()
                     .join("");
-                format!("ipc.Client: response_code = {code}:\n{msg}")
+                (
+                    msg.clone(),
+                    format!("ipc.Client: response_code = {code}:\n{msg}"),
+                )
             }
             Value::Object(map) => {
                 if let Some(Value::String(e)) = map.get("error") {
-                    e.clone()
+                    (e.clone(), e.clone())
                 } else {
-                    format!("ipc.Client: response_code = {code}:\n{result:#}")
+                    let s = format!("{result:#}");
+                    (
+                        s.clone(),
+                        format!("ipc.Client: response_code = {code}:\n{s}"),
+                    )
                 }
             }
-            _ => format!("ipc.Client: response_code = {code}: {result:?}"),
+            _ => {
+                let s = format!("{result:?}");
+                (
+                    s.clone(),
+                    format!("ipc.Client: response_code = {code}: {s}"),
+                )
+            }
+        };
+        QtileError {
+            code,
+            message,
+            formatted,
         }
     }
 
