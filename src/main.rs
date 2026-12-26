@@ -13,11 +13,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
-    simple_logger::SimpleLogger::new()
-        .with_level(log::LevelFilter::Info)
-        .env()
-        .init()
-        .ok(); // Ignore re-init error in tests
     let client = QtileClient::new();
 
     match args.command {

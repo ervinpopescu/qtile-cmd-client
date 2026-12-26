@@ -1,13 +1,18 @@
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
-use shellexpand::tilde;
+
+fn default_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from("~/.cache"))
+}
 
 /// Per-syscall read timeout used with `set_read_timeout`. Kept short so that
 /// the manual read loop can poll the overall `READ_TOTAL_TIMEOUT` deadline.
@@ -27,11 +32,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 3.  `DISPLAY` environment variable.
 /// 4.  Default locations for Wayland (`wayland-0`) and X11 (`:0`).
 pub(crate) fn find_sockfile(display: Option<String>) -> PathBuf {
-    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").unwrap_or(tilde("~/.cache").to_string());
+    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
     let x11_display = std::env::var("DISPLAY").ok();
 
-    find_sockfile_with_env(display, Some(xdg_cache_home), wayland_display, x11_display)
+    find_sockfile_with_env(display, xdg_cache_home, wayland_display, x11_display)
 }
 
 pub(crate) fn find_sockfile_with_env(
@@ -40,8 +45,11 @@ pub(crate) fn find_sockfile_with_env(
     wayland_display: Option<String>,
     x11_display: Option<String>,
 ) -> PathBuf {
-    let xdg_cache_home = xdg_cache_home.unwrap_or_else(|| tilde("~/.cache").to_string());
-    let cache_dir = Path::new(&xdg_cache_home);
+    let cache_dir = xdg_cache_home
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cache_dir);
+    let cache_dir = cache_dir.as_path();
 
     match display {
         Some(s) => cache_dir.join("qtile").join(format!("qtilesocket.{s}")),

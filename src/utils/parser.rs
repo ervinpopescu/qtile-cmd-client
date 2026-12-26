@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use serde_json::Value;
 use std::{collections::HashMap, str::FromStr};
-use strum::Display;
 
-#[derive(PartialEq, Debug, Display)]
+#[derive(PartialEq, Debug)]
 pub(crate) enum NumberOrString {
     Uint(u32),
     String(String),
