@@ -2,3 +2,5 @@
 .dockerbuilt
 /.worktrees/
 .dockerbuilt
+/result
+/result-*
