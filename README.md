@@ -85,6 +85,19 @@ Use `--framed` to support the new length-prefixed IPC protocol (Qtile PR #5835).
 
 [![codecov graph](https://codecov.io/github/ervinpopescu/qtile-cmd-client/graphs/icicle.svg?token=AZWI2H69RP)](https://codecov.io/github/ervinpopescu/qtile-cmd-client)
 
+## Nix
+
+Build, run checks, or open a development shell with flakes:
+
+```bash
+nix build
+nix run . -- --help
+nix flake check
+nix develop
+```
+
+Tests that need a live Qtile socket (X11 or Wayland) stay marked `#[ignore]` and run in the existing `rust.yml` workflow, not in the Nix sandbox.
+
 ## License
 
 GNU GENERAL PUBLIC LICENSE Version 3
