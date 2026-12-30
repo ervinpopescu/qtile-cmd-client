@@ -6,23 +6,48 @@ PYTHON_VERSION="${1:-3.13}"
 
 # === X11 ===
 export DISPLAY=:99
-sudo Xvfb -ac "$DISPLAY" -screen 0 1280x1024x24 &>/dev/null &
+# Xvfb needs a root-owned socket directory on a fresh runner.
+if [ ! -d /tmp/.X11-unix ]; then
+  sudo mkdir -m 1777 -p /tmp/.X11-unix
+fi
 
-XDG_X11="/tmp/qtile-test-x11-$$"
+XDG_X11=$(mktemp -d /tmp/qtile-test-x11-XXXXXX)
 mkdir -p "$XDG_X11/qtile"
 
+Xvfb -ac "$DISPLAY" -screen 0 1280x1024x24 -displayfd 3 \
+  3>"$XDG_X11/xvfb-ready" &>"$XDG_X11/xvfb.log" &
+xvfb_pid=$!
+qtile_x11_pid=
+
 cleanup_x11() {
-  pkill -9 qtile || true
-  sudo pkill -9 -f "Xvfb $DISPLAY" || true
+  if [ -n "$qtile_x11_pid" ]; then
+    kill -KILL "$qtile_x11_pid" 2>/dev/null || true
+    wait "$qtile_x11_pid" 2>/dev/null || true
+  fi
+  kill "$xvfb_pid" 2>/dev/null || true
+  wait "$xvfb_pid" 2>/dev/null || true
   rm -rf "$XDG_X11"
+}
+trap cleanup_x11 EXIT
+
+# Xvfb writes the display number once it can accept connections.
+xvfb_timeout=60
+# shellcheck disable=SC2016
+timeout "$xvfb_timeout" bash -c 'until [ -s "$1" ]; do
+  kill -0 "$2" 2>/dev/null || exit 1
+  sleep 0.2
+done' _ "$XDG_X11/xvfb-ready" "$xvfb_pid" || {
+  echo "Xvfb on $DISPLAY failed to become ready within $xvfb_timeout seconds" >&2
+  cat "$XDG_X11/xvfb.log" >&2
+  exit 1
 }
 
 XDG_CACHE_HOME="$XDG_X11" qtile start -p "qtile-x11-$PYTHON_VERSION.log" &>qtile_x11.log &
+qtile_x11_pid=$!
 
 timeout 10 bash -c "while ! [ -S \"$XDG_X11/qtile/qtilesocket.$DISPLAY\" ]; do sleep 0.2; done" || {
   echo "Qtile X11 failed to start"
   cat qtile_x11.log
-  cleanup_x11
   exit 1
 }
 
@@ -30,10 +55,10 @@ XDG_CACHE_HOME="$XDG_X11" cargo test --lib -q --all-features -- --nocapture --sh
   echo "--- X11 QTILE LOG ---"
   cat "qtile-x11-$PYTHON_VERSION.log"
   cat qtile_x11.log
-  cleanup_x11
   exit 1
 }
 cleanup_x11
+trap - EXIT
 
 # === Wayland ===
 export LC_TYPE=en_US.UTF-8
@@ -49,11 +74,13 @@ XDG_WL="/tmp/qtile-test-wl-$$"
 mkdir -p "$XDG_WL/qtile"
 
 cleanup_wl() {
-  pkill -9 qtile || true
+  kill -KILL "$qtile_wl_pid" 2>/dev/null || true
+  wait "$qtile_wl_pid" 2>/dev/null || true
   rm -rf "$XDG_WL"
 }
 
 XDG_CACHE_HOME="$XDG_WL" qtile start -b wayland -p "qtile-wl-$PYTHON_VERSION.log" &>qtile_wl.log &
+qtile_wl_pid=$!
 
 timeout 10 bash -c "while ! [ -S \"$XDG_WL/qtile/qtilesocket.$WAYLAND_DISPLAY\" ]; do sleep 0.2; done" || {
   echo "Qtile Wayland failed to start"
