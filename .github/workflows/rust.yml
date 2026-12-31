@@ -60,8 +60,12 @@ jobs:
 
           # Clean up any residual doc or zsh completion directories that cause NFS rename failures
           # and remove rust-docs which is extremely slow to extract and unused in CI.
-          rustup component remove rust-docs --toolchain stable || true
-          rustup component remove rust-docs --toolchain nightly || true
+          if rustup component list --installed --toolchain stable | grep -q '^rust-docs-'; then
+            rustup component remove rust-docs --toolchain stable
+          fi
+          if rustup component list --installed --toolchain nightly | grep -q '^rust-docs-'; then
+            rustup component remove rust-docs --toolchain nightly
+          fi
           rm -rf /opt/hostedtoolcache/rustup/toolchains/*/share/doc
           rm -rf /opt/hostedtoolcache/rustup/toolchains/*/share/zsh
           rm -rf /opt/hostedtoolcache/rustup/tmp/*
