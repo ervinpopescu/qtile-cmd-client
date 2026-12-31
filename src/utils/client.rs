@@ -3,7 +3,7 @@ use super::{
     parser::{CommandAction, CommandParser},
 };
 use serde_json::Value;
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, path::Path};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallResult {
@@ -117,18 +117,28 @@ impl QtileClient {
 
     /// Executes a command or fetches help text based on the provided [`CommandQuery`].
     pub fn call(&self, query: CommandQuery) -> anyhow::Result<CallResult> {
-        let action = CommandParser::from_params(
+        self.call_with_socket(query, None)
+    }
+
+    /// Executes a command or fetches help text against an optional explicit IPC socket path.
+    pub fn call_with_socket(
+        &self,
+        query: CommandQuery,
+        socket: Option<&Path>,
+    ) -> anyhow::Result<CallResult> {
+        let action = CommandParser::from_params_with_socket(
             query.object,
             query.function,
             query.args,
             query.kwargs,
             query.lifted,
             query.info,
+            socket,
         )?;
         match action {
             CommandAction::Execute(c) => {
                 let data = c.to_payload()?;
-                let response = Client::send_request(data);
+                let response = Client::send_request_to(socket, data);
                 Client::match_response(response).map(CallResult::Value)
             }
             CommandAction::Help(text) => Ok(CallResult::Text(text)),

@@ -7,7 +7,28 @@ use std::{
 
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
-use shellexpand::tilde;
+
+/// Structured error returned by Qtile's IPC command server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QtileError {
+    pub code: u64,
+    pub message: String,
+    formatted: String,
+}
+
+impl std::fmt::Display for QtileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.formatted)
+    }
+}
+
+impl std::error::Error for QtileError {}
+
+fn default_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache"))
+        .unwrap_or_else(|| PathBuf::from("~/.cache"))
+}
 
 /// Per-syscall read timeout used with `set_read_timeout`. Kept short so that
 /// the manual read loop can poll the overall `READ_TOTAL_TIMEOUT` deadline.
@@ -27,11 +48,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 3.  `DISPLAY` environment variable.
 /// 4.  Default locations for Wayland (`wayland-0`) and X11 (`:0`).
 pub(crate) fn find_sockfile(display: Option<String>) -> PathBuf {
-    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").unwrap_or(tilde("~/.cache").to_string());
+    let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
     let x11_display = std::env::var("DISPLAY").ok();
 
-    find_sockfile_with_env(display, Some(xdg_cache_home), wayland_display, x11_display)
+    find_sockfile_with_env(display, xdg_cache_home, wayland_display, x11_display)
 }
 
 pub(crate) fn find_sockfile_with_env(
@@ -40,8 +61,11 @@ pub(crate) fn find_sockfile_with_env(
     wayland_display: Option<String>,
     x11_display: Option<String>,
 ) -> PathBuf {
-    let xdg_cache_home = xdg_cache_home.unwrap_or_else(|| tilde("~/.cache").to_string());
-    let cache_dir = Path::new(&xdg_cache_home);
+    let cache_dir = xdg_cache_home
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cache_dir);
+    let cache_dir = cache_dir.as_path();
 
     match display {
         Some(s) => cache_dir.join("qtile").join(format!("qtilesocket.{s}")),
@@ -94,7 +118,12 @@ impl Client {
 
     /// Send a message and get a response using a one-off connection.
     pub fn send_request(data: String) -> anyhow::Result<String> {
-        let mut client = Self::connect()?;
+        Self::send_request_to(None, data)
+    }
+
+    /// Send a message to an explicit socket path (or the discovered default when `None`).
+    pub fn send_request_to(path: Option<&Path>, data: String) -> anyhow::Result<String> {
+        let mut client = Self::connect_with_path(path.map(Path::to_path_buf))?;
         client.stream.write_all(data.as_bytes())?;
 
         // Issue 2: ENOTCONN / BrokenPipe from shutdown means the server already closed
@@ -201,7 +230,7 @@ impl Client {
                         let n = n.as_u64().context("ipc.Client: invalid status code")?;
                         match n {
                             0 => Ok(result.clone()),
-                            n => bail!("{}", Self::format_error_result(result, n)),
+                            n => Err(Self::error_from_result(result, n).into()),
                         }
                     }
                     _ => bail!("ipc.Client: status is not a number: {status:?}"),
@@ -224,7 +253,7 @@ impl Client {
                         let n = n.as_u64().context("ipc.Client: invalid status code")?;
                         match n {
                             0 => Ok(result.clone()),
-                            n => bail!("{}", Self::format_error_result(result, n)),
+                            n => Err(Self::error_from_result(result, n).into()),
                         }
                     }
                     _ => bail!("ipc.Client: status is not a number: {status:?}"),
@@ -234,12 +263,13 @@ impl Client {
         }
     }
 
-    fn format_error_result(result: &Value, code: u64) -> String {
-        match result {
-            Value::String(s) => format!("ipc.Client: response_code = {code}:\n{s}"),
+    fn error_from_result(result: &Value, code: u64) -> QtileError {
+        let (message, formatted) = match result {
+            Value::String(s) => (
+                s.clone(),
+                format!("ipc.Client: response_code = {code}:\n{s}"),
+            ),
             Value::Array(arr) => {
-                // Issue 7: preserve non-string values (numbers, booleans, objects, null)
-                // by falling back to JSON rendering instead of silently discarding them.
                 let msg = arr
                     .iter()
                     .map(|v| {
@@ -249,16 +279,34 @@ impl Client {
                     })
                     .collect::<Vec<_>>()
                     .join("");
-                format!("ipc.Client: response_code = {code}:\n{msg}")
+                (
+                    msg.clone(),
+                    format!("ipc.Client: response_code = {code}:\n{msg}"),
+                )
             }
             Value::Object(map) => {
                 if let Some(Value::String(e)) = map.get("error") {
-                    e.clone()
+                    (e.clone(), e.clone())
                 } else {
-                    format!("ipc.Client: response_code = {code}:\n{result:#}")
+                    let s = format!("{result:#}");
+                    (
+                        s.clone(),
+                        format!("ipc.Client: response_code = {code}:\n{s}"),
+                    )
                 }
             }
-            _ => format!("ipc.Client: response_code = {code}: {result:?}"),
+            _ => {
+                let s = format!("{result:?}");
+                (
+                    s.clone(),
+                    format!("ipc.Client: response_code = {code}: {s}"),
+                )
+            }
+        };
+        QtileError {
+            code,
+            message,
+            formatted,
         }
     }
 
@@ -308,6 +356,16 @@ mod tests {
 
         let sock_x11 = find_sockfile_with_env(None, cache, None, Some(":1.0".into()));
         assert!(sock_x11.to_str().unwrap().contains("qtilesocket.:1.0"));
+
+        let sock_default = find_sockfile_with_env(Some(":0".to_string()), None, None, None);
+        assert!(sock_default
+            .to_str()
+            .unwrap()
+            .ends_with(".cache/qtile/qtilesocket.:0"));
+
+        let sock_empty_xdg =
+            find_sockfile_with_env(Some(":0".to_string()), Some(String::new()), None, None);
+        assert_eq!(sock_empty_xdg, sock_default);
     }
 
     #[test]
@@ -385,6 +443,60 @@ mod tests {
         let res = Client::match_response(Ok(locked_legacy));
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("Session locked."));
+
+        // Array result joins strings and stringified items
+        let arr_err = json!([1, ["err: ", 42, " detail"]]).to_string();
+        let err = Client::match_response(Ok(arr_err)).unwrap_err();
+        let qerr = err.downcast_ref::<QtileError>().unwrap();
+        assert_eq!(qerr.code, 1);
+        assert_eq!(qerr.message, "err: 42 detail");
+        assert_eq!(
+            qerr.to_string(),
+            "ipc.Client: response_code = 1:\nerr: 42 detail"
+        );
+
+        // Object result without string "error" field formats as pretty JSON
+        let obj_err = json!([2, {"detail": "bad"}]).to_string();
+        let err = Client::match_response(Ok(obj_err)).unwrap_err();
+        let qerr = err.downcast_ref::<QtileError>().unwrap();
+        assert_eq!(qerr.code, 2);
+        assert!(qerr.message.contains("\"detail\": \"bad\""));
+        assert!(qerr
+            .to_string()
+            .starts_with("ipc.Client: response_code = 2:\n"));
+    }
+
+    #[test]
+    fn test_send_request_to_round_trip() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qticc-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).unwrap();
+            stream.write_all(br#"[0, "pong"]"#).unwrap();
+            req
+        });
+
+        let resp =
+            Client::send_request_to(Some(&sock_path), "[[],\"ping\",[],{},true]".into()).unwrap();
+        let received = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(received, "[[],\"ping\",[],{},true]");
+        assert_eq!(resp, r#"[0, "pong"]"#);
     }
 
     #[test]
